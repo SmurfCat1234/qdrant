@@ -754,6 +754,33 @@ fn query_across_antimeridian(#[case] index_type: IndexType) {
     assert_eq!(point_offsets, vec![2]);
 }
 
+/// Regression test for <https://github.com/qdrant/qdrant/issues/11781>.
+#[rstest]
+#[case(IndexType::Mutable)]
+#[case(IndexType::OnDisk)]
+#[case(IndexType::Immutable)]
+fn query_around_poles(#[case] index_type: IndexType) {
+    let (mut builder, _temp_dir, _) = create_builder(index_type);
+    let _scope = ambient::test_guard();
+
+    let north_pole = GeoPoint::new_unchecked(0.0, 90.0);
+    let south_pole = GeoPoint::new_unchecked(0.0, -90.0);
+    builder.add_point(1, &[&json!([north_pole])]).unwrap();
+    builder.add_point(2, &[&json!([south_pole])]).unwrap();
+
+    let mut index = builder.finalize().unwrap();
+    let around = |center| {
+        let radius = OrderedFloat(500.0);
+        condition_for_geo_radius("test", GeoRadius { center, radius })
+    };
+    assert_eq!(filtered_points(&index, &around(north_pole)), vec![1]);
+    assert_eq!(filtered_points(&index, &around(south_pole)), vec![2]);
+
+    index.remove_point(1).unwrap();
+    assert!(filtered_points(&index, &around(north_pole)).is_empty());
+    assert_eq!(filtered_points(&index, &around(south_pole)), vec![2]);
+}
+
 /// Removing a point with duplicate geo values in a multi-value geo field
 /// must not produce spurious "no points for hash X was found" warnings.
 #[rstest]

@@ -263,6 +263,15 @@ fn sphere_neighbor(hash: GeoHash, direction: Direction) -> Result<GeoHash, Geoha
 }
 
 pub fn encode_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
+    // The encoder wraps latitude 90, and values that round to it, into the cells at -90.
+    // Longitude wraps the same way, but 180 and -180 are the same meridian.
+    let max_lat = LAT_RANGE.end - COORD_EPS;
+    let lat = if (max_lat..=LAT_RANGE.end).contains(&lat) {
+        max_lat
+    } else {
+        lat
+    };
+
     let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
     GeoHash::try_from(encoded_string)
 }
@@ -360,15 +369,14 @@ impl TryFrom<GeoBoundingBox> for GeohashBoundingBox {
             lon: OrderedFloat(max_lon),
         } = bounding_box.bottom_right;
 
-        // The encoder wraps longitude 180 into the cells at -180 and latitude 90 into the cells
-        // at -90, which cuts the cover short. Points on these edges don't match anyway.
+        // The encoder wraps longitude 180 into the cells at -180, which cuts the cover short.
+        // Points on this edge don't match anyway.
         let inside = |value: f64, end: f64| if value == end { end - COORD_EPS } else { value };
 
         // Coordinates are user input (query filters), so don't include them in the error:
         // the error is returned to the client and may end up in logs.
         let encode = |lon, lat| {
-            let (lon, lat) = (inside(lon, LON_RANGE.end), inside(lat, LAT_RANGE.end));
-            encode_max_precision(lon, lat).map_err(|_| {
+            encode_max_precision(inside(lon, LON_RANGE.end), lat).map_err(|_| {
                 OperationError::validation_error(
                     "Geo coordinates of the condition are out of range",
                 )
@@ -1017,6 +1025,32 @@ mod tests {
                 assert!(hashes.iter().any(|&hash| city_hash.starts_with(hash)));
             }
         }
+    }
+
+    /// Regression test for <https://github.com/qdrant/qdrant/issues/11781>.
+    #[test]
+    fn circle_hashes_cover_north_pole() {
+        let circle = GeoRadius {
+            center: GeoPoint::new_unchecked(0.0, 90.0),
+            radius: OrderedFloat(500.0),
+        };
+        let hashes = circle_hashes(&circle, 50).unwrap();
+
+        // The first two latitudes round to 90 in the encoder, the third one does not
+        for lat in [90.0, 90f64.next_down(), 90f64.next_down().next_down()] {
+            for lon in [-180.0, 0.0, 120.0, 180.0] {
+                assert!(circle.check_point(&GeoPoint::new_unchecked(lon, lat)));
+                let point_hash = encode_max_precision(lon, lat).unwrap();
+                assert!(
+                    hashes.iter().any(|&hash| point_hash.starts_with(hash)),
+                    "({lon}, {lat}) is not covered",
+                );
+            }
+        }
+
+        // Only valid latitudes are moved
+        assert!(encode_max_precision(0.0, 90f64.next_up()).is_err());
+        assert!(encode_max_precision(0.0, f64::NAN).is_err());
     }
 
     #[test]
