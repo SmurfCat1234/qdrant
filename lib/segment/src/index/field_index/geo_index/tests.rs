@@ -781,6 +781,57 @@ fn query_around_poles(#[case] index_type: IndexType) {
     assert_eq!(filtered_points(&index, &around(south_pole)), vec![2]);
 }
 
+/// Older versions stored latitude 90 in the cells at -90. Deleting such a point must update the
+/// counts of these cells, both at runtime and when the index is loaded with the point deleted.
+#[rstest]
+fn delete_north_pole_from_old_index(
+    #[values(IndexType::OnDisk, IndexType::Immutable)] index_type: IndexType,
+    #[values(false, true)] deleted_before_load: bool,
+) {
+    let _scope = ambient::test_guard();
+    let north_pole = GeoPoint::new_unchecked(0.0, 90.0);
+    let near_north_pole = GeoPoint::new_unchecked(0.0, 89.999);
+    let south_pole = GeoPoint::new_unchecked(0.0, -90.0);
+
+    // Build the files of the old version: point 1 is at the north pole, its hash at the south pole
+    let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
+    let mut builder = GeoIndex::builder_mmap(temp_dir.path(), Memory::Cold, &empty_deleted());
+    for (idx, value) in [(1, south_pole), (2, south_pole), (3, near_north_pole)] {
+        builder.add_point(idx, &[&json!([value])]).unwrap();
+    }
+    builder.in_memory_index.point_to_values[1] = vec![north_pole];
+    builder.finalize().unwrap();
+
+    let index = if deleted_before_load {
+        reload_index(index_type, &temp_dir, &deleted_with(&[1]))
+    } else {
+        let mut index = reload_index(index_type, &temp_dir, &empty_deleted());
+        index.remove_point(1).unwrap();
+        index
+    };
+
+    let around = |center| {
+        let radius = OrderedFloat(500.0);
+        condition_for_geo_radius("test", GeoRadius { center, radius })
+    };
+    assert_eq!(filtered_points(&index, &around(north_pole)), vec![3]);
+    assert_eq!(filtered_points(&index, &around(south_pole)), vec![2]);
+
+    let counts = [near_north_pole, south_pole].map(|point| {
+        let hash = encode_max_precision(point.lon.0, point.lat.0).unwrap();
+        let cell = hash.truncate(1);
+        let points = index.points_of_hash(cell).unwrap();
+        (points, index.values_of_hash(cell).unwrap())
+    });
+    let expected = match index_type {
+        IndexType::Immutable => [(1, 1), (1, 1)],
+        // Counts in the files don't change on deletion
+        IndexType::OnDisk => [(1, 1), (2, 2)],
+        IndexType::Mutable => unreachable!(),
+    };
+    assert_eq!(counts, expected);
+}
+
 /// Removing a point with duplicate geo values in a multi-value geo field
 /// must not produce spurious "no points for hash X was found" warnings.
 #[rstest]

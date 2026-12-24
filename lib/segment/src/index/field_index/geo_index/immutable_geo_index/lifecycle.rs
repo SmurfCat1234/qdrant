@@ -10,7 +10,9 @@ use super::super::on_disk_geo_index::OnDiskGeoIndex;
 use super::{Counts, DELETED_SENTINEL, ImmutableGeoIndex};
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::index::field_index::geo_hash::{GeoHash, encode_max_precision};
+use crate::index::field_index::geo_hash::{
+    GeoHash, encode_max_precision, encode_max_precision_legacy,
+};
 use crate::index::field_index::immutable_point_to_values::ImmutablePointToValues;
 use crate::index::payload_config::{ImmutableLayout, StorageType};
 use crate::types::GeoPoint;
@@ -106,7 +108,7 @@ impl<S: UniversalRead> ImmutableGeoIndex<S> {
 
             let mut removed_geo_hashes = Vec::with_capacity(removed_geo_points.len());
             for geo_point in removed_geo_points {
-                removed_geo_hashes.push(encode_max_precision(geo_point.lon.0, geo_point.lat.0)?);
+                removed_geo_hashes.push(index.stored_hash(&geo_point)?);
             }
             for &removed_geo_hash in &removed_geo_hashes {
                 index.decrement_hash_value_counts(removed_geo_hash);
@@ -216,8 +218,7 @@ impl<S: UniversalRead> ImmutableGeoIndex<S> {
         let mut removed_geo_hashes = Vec::with_capacity(removed_geo_points.len());
 
         for removed_geo_point in removed_geo_points {
-            let removed_geo_hash: GeoHash =
-                encode_max_precision(removed_geo_point.lon.0, removed_geo_point.lat.0)?;
+            let removed_geo_hash = self.stored_hash(&removed_geo_point)?;
             removed_geo_hashes.push(removed_geo_hash);
 
             self.storage.remove_point(idx);
@@ -265,6 +266,16 @@ impl<S: UniversalRead> ImmutableGeoIndex<S> {
                     .copied()
                     .filter(|&id| id != DELETED_SENTINEL)
             })
+    }
+
+    /// The hash under which the index files store a value of this index.
+    fn stored_hash(&self, point: &GeoPoint) -> OperationResult<GeoHash> {
+        let hash = encode_max_precision(point.lon.0, point.lat.0)?;
+        if self.points_map_hashes.binary_search(&hash).is_ok() {
+            return Ok(hash);
+        }
+        // Same hash, except for latitude 90 in files built by older versions
+        Ok(encode_max_precision_legacy(point.lon.0, point.lat.0)?)
     }
 
     pub(super) fn decrement_hash_value_counts(&mut self, geo_hash: GeoHash) {

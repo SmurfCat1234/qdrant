@@ -272,6 +272,13 @@ pub fn encode_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError>
         lat
     };
 
+    encode_max_precision_legacy(lon, lat)
+}
+
+/// Like [`encode_max_precision`], but puts latitude 90 into the cells at -90.
+///
+/// Files of immutable geo indexes built by older versions contain such hashes.
+pub fn encode_max_precision_legacy(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
     let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
     GeoHash::try_from(encoded_string)
 }
