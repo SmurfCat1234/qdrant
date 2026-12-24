@@ -19,7 +19,7 @@ use serde_json::json;
 use tempfile::{Builder, TempDir};
 
 use super::builders::{GeoIndexGridstoreBuilder, GeoIndexMmapBuilder};
-use super::on_disk_geo_index::OnDiskGeoIndex;
+use super::on_disk_geo_index::{OnDiskGeoIndex, STATS_PATH};
 use super::read_only::ReadOnlyGeoIndex;
 use super::read_ops::GeoIndexRead;
 use super::{GEO_QUERY_MAX_REGION, GeoIndex};
@@ -781,6 +781,41 @@ fn query_around_poles(#[case] index_type: IndexType) {
     assert_eq!(filtered_points(&index, &around(south_pole)), vec![2]);
 }
 
+/// The largest latitude below 90 rounds to 90 in the encoder, and unlike 90 it is inside of boxes and
+/// polygons which end at the pole.
+#[rstest]
+#[case(IndexType::Mutable)]
+#[case(IndexType::OnDisk)]
+#[case(IndexType::Immutable)]
+fn query_box_and_polygon_at_north_pole(#[case] index_type: IndexType) {
+    let (mut builder, _temp_dir, _) = create_builder(index_type);
+    let _scope = ambient::test_guard();
+
+    let point = GeoPoint::new_unchecked(5.0, 90f64.next_down());
+    builder.add_point(1, &[&json!([point])]).unwrap();
+    let index = builder.finalize().unwrap();
+
+    let top_left = GeoPoint::new_unchecked(-10.0, 90.0);
+    let bottom_right = GeoPoint::new_unchecked(10.0, 80.0);
+    let bounding_box = GeoBoundingBox {
+        top_left,
+        bottom_right,
+    };
+    let polygon = build_polygon(vec![
+        (-10.0, 90.0),
+        (-10.0, 80.0),
+        (10.0, 80.0),
+        (10.0, 90.0),
+        (-10.0, 90.0),
+    ]);
+    let found = [
+        condition_for_geo_box("test", bounding_box),
+        condition_for_geo_polygon("test", polygon),
+    ]
+    .map(|condition| filtered_points(&index, &condition));
+    assert_eq!(found, [vec![1], vec![1]]);
+}
+
 /// Older versions stored latitude 90 in the cells at -90. Deleting such a point must update the
 /// counts of these cells, both at runtime and when the index is loaded with the point deleted.
 #[rstest]
@@ -790,19 +825,29 @@ fn delete_north_pole_from_old_index(
 ) {
     let _scope = ambient::test_guard();
     let north_pole = GeoPoint::new_unchecked(0.0, 90.0);
-    let near_north_pole = GeoPoint::new_unchecked(0.0, 89.999);
     let south_pole = GeoPoint::new_unchecked(0.0, -90.0);
+    // In the same cell as the north pole now, but was not moved to -90 by older versions
+    let same_cell = GeoPoint::new_unchecked(0.0, 90f64.next_down().next_down());
+    let near_north_pole = GeoPoint::new_unchecked(0.0, 89.999);
 
-    // Build the files of the old version: point 1 is at the north pole, its hash at the south pole
+    // Build the files of the old version: hashes of point 1 are all at the south pole
     let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
     let mut builder = GeoIndex::builder_mmap(temp_dir.path(), Memory::Cold, &empty_deleted());
-    for (idx, value) in [(1, south_pole), (2, south_pole), (3, near_north_pole)] {
+    let all_south = json!([south_pole, south_pole, south_pole]);
+    builder.add_point(1, &[&all_south]).unwrap();
+    for (idx, value) in [(2, south_pole), (3, same_cell), (4, near_north_pole)] {
         builder.add_point(idx, &[&json!([value])]).unwrap();
     }
-    builder.in_memory_index.point_to_values[1] = vec![north_pole];
+    builder.in_memory_index.point_to_values[1] = vec![north_pole, north_pole, south_pole];
     builder.finalize().unwrap();
+    let stats_path = temp_dir.path().join(STATS_PATH);
+    let mut stats: serde_json::Value =
+        serde_json::from_slice(&fs_err::read(&stats_path).unwrap()).unwrap();
+    let removed = stats.as_object_mut().unwrap().remove("north_pole_fixed");
+    assert_eq!(removed, Some(json!(true)));
+    fs_err::write(&stats_path, stats.to_string()).unwrap();
 
-    let index = if deleted_before_load {
+    let mut index = if deleted_before_load {
         reload_index(index_type, &temp_dir, &deleted_with(&[1]))
     } else {
         let mut index = reload_index(index_type, &temp_dir, &empty_deleted());
@@ -810,26 +855,40 @@ fn delete_north_pole_from_old_index(
         index
     };
 
-    let around = |center| {
-        let radius = OrderedFloat(500.0);
-        condition_for_geo_radius("test", GeoRadius { center, radius })
-    };
-    assert_eq!(filtered_points(&index, &around(north_pole)), vec![3]);
-    assert_eq!(filtered_points(&index, &around(south_pole)), vec![2]);
+    let radius = OrderedFloat(500.0);
+    let around = |center| condition_for_geo_radius("test", GeoRadius { center, radius });
+    let check =
+        |index: &GeoIndex, pole: GeoPoint, points: Vec<PointOffsetType>, counts: (usize, usize)| {
+            assert_eq!(filtered_points(index, &around(pole)), points);
+            let cell = encode_max_precision(pole.lon.0, pole.lat.0)
+                .unwrap()
+                .truncate(1);
+            let stored_counts = (
+                index.points_of_hash(cell).unwrap(),
+                index.values_of_hash(cell).unwrap(),
+            );
+            assert_eq!(stored_counts, counts);
+            let estimation = index.estimate_cardinality(&around(pole)).unwrap().unwrap();
+            assert_eq!(estimation.max, counts.0);
+        };
 
-    let counts = [near_north_pole, south_pole].map(|point| {
-        let hash = encode_max_precision(point.lon.0, point.lat.0).unwrap();
-        let cell = hash.truncate(1);
-        let points = index.points_of_hash(cell).unwrap();
-        (points, index.values_of_hash(cell).unwrap())
-    });
-    let expected = match index_type {
-        IndexType::Immutable => [(1, 1), (1, 1)],
-        // Counts in the files don't change on deletion
-        IndexType::OnDisk => [(1, 1), (2, 2)],
-        IndexType::Mutable => unreachable!(),
-    };
-    assert_eq!(counts, expected);
+    // Counts of the on-disk index don't change on deletion
+    let on_disk = index_type == IndexType::OnDisk;
+    check(&index, north_pole, vec![3, 4], (2, 2));
+    check(
+        &index,
+        south_pole,
+        vec![2],
+        if on_disk { (2, 4) } else { (1, 1) },
+    );
+
+    index.remove_point(3).unwrap();
+    check(
+        &index,
+        north_pole,
+        vec![4],
+        if on_disk { (2, 2) } else { (1, 1) },
+    );
 }
 
 /// Removing a point with duplicate geo values in a multi-value geo field

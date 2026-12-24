@@ -270,12 +270,12 @@ impl<S: UniversalRead> ImmutableGeoIndex<S> {
 
     /// The hash under which the index files store a value of this index.
     fn stored_hash(&self, point: &GeoPoint) -> OperationResult<GeoHash> {
-        let hash = encode_max_precision(point.lon.0, point.lat.0)?;
-        if self.points_map_hashes.binary_search(&hash).is_ok() {
-            return Ok(hash);
-        }
-        // Same hash, except for latitude 90 in files built by older versions
-        Ok(encode_max_precision_legacy(point.lon.0, point.lat.0)?)
+        let encode = if self.storage.north_pole_fixed {
+            encode_max_precision
+        } else {
+            encode_max_precision_legacy
+        };
+        Ok(encode(point.lon.0, point.lat.0)?)
     }
 
     pub(super) fn decrement_hash_value_counts(&mut self, geo_hash: GeoHash) {

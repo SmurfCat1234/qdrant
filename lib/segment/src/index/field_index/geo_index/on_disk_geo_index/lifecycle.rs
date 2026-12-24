@@ -138,6 +138,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             &StoredGeoIndexStat {
                 points_values_count: dynamic_index.points_values_count,
                 max_values_per_point: dynamic_index.max_values_per_point,
+                north_pole_fixed: true,
             },
         )?;
 
@@ -283,6 +284,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             },
             points_values_count: stats.points_values_count,
             max_values_per_point: stats.max_values_per_point,
+            north_pole_fixed: stats.north_pole_fixed,
             compact_deleted_mask,
             cold: memory.is_cold(),
         }))
@@ -655,6 +657,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             storage,
             points_values_count: _,
             max_values_per_point: _,
+            north_pole_fixed: _,
             compact_deleted_mask,
             cold: _,
         } = self;
